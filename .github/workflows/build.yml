@@ -1,0 +1,719 @@
+name: build-apk
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Создать файлы проекта
+        run: |
+          set -e
+
+          cat > settings.gradle <<'EOF_1'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Poligon80"
+          include ':app'
+          EOF_1
+
+
+          cat > build.gradle <<'EOF_2'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF_2
+
+
+          cat > gradle.properties <<'EOF_3'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          EOF_3
+
+          mkdir -p app
+          cat > app/build.gradle <<'EOF_4'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'ru.poligon80'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'ru.poligon80'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '3.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+          }
+          EOF_4
+
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_5'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Poligon 80"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_5
+
+          mkdir -p app/src/main/java/ru/poligon80
+          cat > app/src/main/java/ru/poligon80/LanBridge.java <<'EOF_6'
+          package ru.poligon80;
+
+          import android.content.Context;
+          import android.net.nsd.NsdManager;
+          import android.net.nsd.NsdServiceInfo;
+          import android.net.wifi.WifiManager;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.Log;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+
+          import org.json.JSONObject;
+
+          import java.io.BufferedReader;
+          import java.io.BufferedWriter;
+          import java.io.IOException;
+          import java.io.InputStreamReader;
+          import java.io.OutputStreamWriter;
+          import java.net.InetSocketAddress;
+          import java.net.ServerSocket;
+          import java.net.Socket;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.Deque;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.atomic.AtomicInteger;
+
+          /**
+           * Нативный мост для игры.
+           * - Хост: открывает TCP-сервер и объявляет игру в сети через NSD (mDNS).
+           * - Гость: видит объявленные игры (событие "svc") и подключается по TCP.
+           * Сообщения между телефонами — строки JSON, одна строка на сообщение.
+           * JS получает события через window.__lanEvent (см. assets/lan_peer.js).
+           */
+          public class LanBridge {
+
+              private static final String TAG = "LanBridge";
+              private static final String SERVICE_TYPE = "_poligon80._tcp.";
+
+              private final Context ctx;
+              private final WebView web;
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final NsdManager nsd;
+
+              private final Map<String, Socket> sockets = new ConcurrentHashMap<>();
+              private final Map<String, BufferedWriter> writers = new ConcurrentHashMap<>();
+              private final AtomicInteger seq = new AtomicInteger();
+
+              private ServerSocket server;
+              private NsdManager.RegistrationListener regListener;
+              private NsdManager.DiscoveryListener discListener;
+              private WifiManager.MulticastLock mcast;
+
+              // NSD разрешает только одно resolve за раз, поэтому очередь
+              private final Deque<NsdServiceInfo> resolveQueue = new ArrayDeque<>();
+              private boolean resolving = false;
+
+              public LanBridge(Context ctx, WebView web) {
+                  this.ctx = ctx.getApplicationContext();
+                  this.web = web;
+                  this.nsd = (NsdManager) ctx.getSystemService(Context.NSD_SERVICE);
+              }
+
+              // ================= вызовы из JS =================
+
+              @JavascriptInterface
+              public synchronized void hostStart(final String name, final String ver, final String host,
+                                                 final int max, final int pw) {
+                  hostStopInternal();
+                  try {
+                      server = new ServerSocket(0); // случайный свободный порт
+                  } catch (IOException e) {
+                      emit(ev("t", "hosterr", "m", "no-socket"));
+                      return;
+                  }
+                  final ServerSocket ss = server;
+                  Thread acceptor = new Thread(() -> acceptLoop(ss), "lan-accept");
+                  acceptor.setDaemon(true);
+                  acceptor.start();
+
+                  NsdServiceInfo info = new NsdServiceInfo();
+                  info.setServiceName(name);
+                  info.setServiceType(SERVICE_TYPE);
+                  info.setPort(ss.getLocalPort());
+                  info.setAttribute("v", ver);
+                  info.setAttribute("h", host.length() > 40 ? host.substring(0, 40) : host);
+                  info.setAttribute("x", String.valueOf(max));
+                  info.setAttribute("p", String.valueOf(pw));
+
+                  regListener = new NsdManager.RegistrationListener() {
+                      @Override public void onServiceRegistered(NsdServiceInfo i) {
+                          emit(ev("t", "host", "name", i.getServiceName()));
+                      }
+                      @Override public void onRegistrationFailed(NsdServiceInfo i, int code) {
+                          emit(ev("t", "hosterr", "m", "reg-" + code));
+                      }
+                      @Override public void onServiceUnregistered(NsdServiceInfo i) { }
+                      @Override public void onUnregistrationFailed(NsdServiceInfo i, int code) { }
+                  };
+                  acquireMulticast();
+                  nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, regListener);
+              }
+
+              @JavascriptInterface
+              public synchronized void hostStop() {
+                  hostStopInternal();
+              }
+
+              @JavascriptInterface
+              public synchronized void discoverStart() {
+                  if (discListener != null) return;
+                  acquireMulticast();
+                  discListener = new NsdManager.DiscoveryListener() {
+                      @Override public void onStartDiscoveryFailed(String type, int code) {
+                          Log.w(TAG, "discovery failed " + code);
+                          synchronized (LanBridge.this) { discListener = null; }
+                      }
+                      @Override public void onStopDiscoveryFailed(String type, int code) { }
+                      @Override public void onDiscoveryStarted(String type) { }
+                      @Override public void onDiscoveryStopped(String type) { }
+                      @Override public void onServiceFound(NsdServiceInfo info) {
+                          enqueueResolve(info);
+                      }
+                      @Override public void onServiceLost(NsdServiceInfo info) {
+                          emit(ev("t", "lost", "name", info.getServiceName()));
+                      }
+                  };
+                  nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discListener);
+              }
+
+              @JavascriptInterface
+              public void connect(final String cid, final String ip, final int port) {
+                  new Thread(() -> {
+                      try {
+                          Socket s = new Socket();
+                          s.connect(new InetSocketAddress(ip, port), 4000);
+                          s.setTcpNoDelay(true);
+                          attach(cid, s);
+                          emit(ev("t", "open", "cid", cid));
+                          readLoop(cid, s);
+                      } catch (IOException e) {
+                          emit(ev("t", "err", "cid", cid, "m", String.valueOf(e.getMessage())));
+                      }
+                  }, "lan-connect-" + cid).start();
+              }
+
+              @JavascriptInterface
+              public void send(String cid, String line) {
+                  BufferedWriter w = writers.get(cid);
+                  if (w == null) return;
+                  try {
+                      synchronized (w) {
+                          w.write(line);
+                          w.write('\n');
+                          w.flush();
+                      }
+                  } catch (IOException e) {
+                      close(cid);
+                  }
+              }
+
+              @JavascriptInterface
+              public void close(String cid) {
+                  writers.remove(cid);
+                  Socket s = sockets.remove(cid);
+                  if (s != null) {
+                      try { s.close(); } catch (IOException ignored) { }
+                  }
+              }
+
+              // ================= внутренняя логика =================
+
+              private void acceptLoop(ServerSocket ss) {
+                  while (!ss.isClosed()) {
+                      try {
+                          Socket s = ss.accept();
+                          s.setTcpNoDelay(true);
+                          String cid = "a" + seq.incrementAndGet();
+                          attach(cid, s);
+                          String ip = s.getInetAddress().getHostAddress();
+                          emit(ev("t", "accept", "cid", cid, "ip", ip));
+                          final String fcid = cid;
+                          new Thread(() -> readLoop(fcid, s), "lan-read-" + cid).start();
+                      } catch (IOException e) {
+                          break; // сервер закрыт
+                      }
+                  }
+              }
+
+              private void attach(String cid, Socket s) throws IOException {
+                  sockets.put(cid, s);
+                  writers.put(cid, new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8)));
+              }
+
+              private void readLoop(String cid, Socket s) {
+                  try (BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))) {
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          emit(ev("t", "line", "cid", cid, "d", line));
+                      }
+                  } catch (IOException e) {
+                      Log.d(TAG, "read ended " + cid + ": " + e.getMessage());
+                  } finally {
+                      writers.remove(cid);
+                      sockets.remove(cid);
+                      try { s.close(); } catch (IOException ignored) { }
+                      emit(ev("t", "close", "cid", cid));
+                  }
+              }
+
+              private synchronized void enqueueResolve(NsdServiceInfo info) {
+                  resolveQueue.add(info);
+                  pumpResolve();
+              }
+
+              private synchronized void pumpResolve() {
+                  if (resolving || resolveQueue.isEmpty()) return;
+                  resolving = true;
+                  NsdServiceInfo next = resolveQueue.poll();
+                  nsd.resolveService(next, new NsdManager.ResolveListener() {
+                      @Override public void onResolveFailed(NsdServiceInfo i, int code) {
+                          resolveDone();
+                      }
+                      @Override public void onServiceResolved(NsdServiceInfo i) {
+                          if (i.getHost() != null) {
+                              JSONObject o = ev("t", "svc", "name", i.getServiceName(),
+                                      "ip", i.getHost().getHostAddress(), "port", i.getPort());
+                              for (Map.Entry<String, byte[]> e : i.getAttributes().entrySet()) {
+                                  try {
+                                      o.put(e.getKey(), new String(e.getValue(), StandardCharsets.UTF_8));
+                                  } catch (Exception ignored) { }
+                              }
+                              emit(o);
+                          }
+                          resolveDone();
+                      }
+                  });
+              }
+
+              private synchronized void resolveDone() {
+                  resolving = false;
+                  pumpResolve();
+              }
+
+              private synchronized void hostStopInternal() {
+                  if (regListener != null) {
+                      try { nsd.unregisterService(regListener); } catch (Exception ignored) { }
+                      regListener = null;
+                  }
+                  if (server != null) {
+                      try { server.close(); } catch (IOException ignored) { }
+                      server = null;
+                  }
+                  for (String cid : new ArrayList<>(sockets.keySet())) close(cid);
+              }
+
+              /** Вызывается из MainActivity.onDestroy. */
+              public synchronized void shutdown() {
+                  hostStopInternal();
+                  if (discListener != null) {
+                      try { nsd.stopServiceDiscovery(discListener); } catch (Exception ignored) { }
+                      discListener = null;
+                  }
+                  if (mcast != null && mcast.isHeld()) mcast.release();
+                  mcast = null;
+              }
+
+              private void acquireMulticast() {
+                  try {
+                      WifiManager wm = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
+                      if (wm != null && (mcast == null || !mcast.isHeld())) {
+                          mcast = wm.createMulticastLock("poligon80-lan");
+                          mcast.setReferenceCounted(false);
+                          mcast.acquire();
+                      }
+                  } catch (Exception e) {
+                      Log.w(TAG, "multicast lock failed", e);
+                  }
+              }
+
+              private static JSONObject ev(Object... kv) {
+                  JSONObject o = new JSONObject();
+                  try {
+                      for (int i = 0; i + 1 < kv.length; i += 2) o.put((String) kv[i], kv[i + 1]);
+                  } catch (Exception e) {
+                      Log.w(TAG, "json", e);
+                  }
+                  return o;
+              }
+
+              private void emit(JSONObject o) {
+                  final String js = "window.__lanEvent && window.__lanEvent(" + o.toString() + ");";
+                  ui.post(() -> web.evaluateJavascript(js, null));
+              }
+          }
+          EOF_6
+
+          mkdir -p app/src/main/java/ru/poligon80
+          cat > app/src/main/java/ru/poligon80/MainActivity.java <<'EOF_7'
+          package ru.poligon80;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          public class MainActivity extends Activity {
+
+              private WebView web;
+              private LanBridge lan;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  web = new WebView(this);
+                  setContentView(web);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  web.setWebViewClient(new WebViewClient());
+                  web.setWebChromeClient(new WebChromeClient());
+
+                  lan = new LanBridge(this, web);
+                  web.addJavascriptInterface(lan, "NativeLan");
+
+                  immersive();
+                  web.loadUrl("file:///android_asset/index.html");
+              }
+
+              private void immersive() {
+                  getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                  | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                  | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                  | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                  | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) immersive();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack();
+                  else super.onBackPressed();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (lan != null) lan.shutdown();
+                  if (web != null) web.destroy();
+                  super.onDestroy();
+              }
+          }
+          EOF_7
+
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/lan_peer.js <<'EOF_8'
+          /* lan_peer.js: сетевой транспорт поверх нативного моста NativeLan (Android).
+             Повторяет API PeerJS (Peer / connection), которое уже использует NetManager,
+             но соединения идут напрямую по Wi-Fi или хотспоту, без интернета. */
+          (function () {
+            if (!window.NativeLan) return; // в обычном браузере не активен
+            const NL = window.NativeLan;
+            const services = new Map(); // имя сервиса (нижний регистр) -> {name, ip, port, v, h, x, p}
+            const conns = new Map();    // cid -> LanConn
+            let cidSeq = 0;
+            let hostPeer = null;        // текущая открытая игра (хост)
+            let discovering = false;
+
+            function startDiscovery() {
+              if (discovering) return;
+              discovering = true;
+              try { NL.discoverStart(); } catch (e) { console.error(e); }
+            }
+
+            function fire(list, arg) {
+              (list || []).slice().forEach(f => { try { f(arg); } catch (e) { console.error(e); } });
+            }
+
+            class LanConn {
+              constructor(cid, incoming, meta) {
+                this.cid = cid;
+                this.incoming = incoming;
+                this.metadata = meta || {};
+                this.open = false;
+                this.closed = false;
+                this.handshaked = !incoming; // у входящих ждём приветствие с метаданными
+                this.peerConnection = undefined; // WebRTC нет, быстрый канал не используется
+                this.listeners = {};
+              }
+              on(ev, cb) { (this.listeners[ev] = this.listeners[ev] || []).push(cb); return this; }
+              _emit(ev, arg) { fire(this.listeners[ev], arg); }
+              send(o) {
+                if (this.closed || !this.open) return;
+                try { NL.send(this.cid, JSON.stringify(o)); } catch (e) { console.error(e); }
+              }
+              close() {
+                if (this.closed) return;
+                this.closed = true;
+                this.open = false;
+                conns.delete(this.cid);
+                try { NL.close(this.cid); } catch (e) {}
+              }
+              _onOpen() { // исходящее TCP-соединение установлено: сразу шлём приветствие
+                this.open = true;
+                try { NL.send(this.cid, JSON.stringify({ __h: this.metadata })); } catch (e) {}
+                this._emit('open');
+              }
+              _onLine(str) {
+                let d;
+                try { d = JSON.parse(str); } catch (e) { return; }
+                if (!this.handshaked) {
+                  if (!d || !d.__h) return;
+                  this.handshaked = true;
+                  this.metadata = d.__h;
+                  this.open = true;
+                  if (hostPeer) hostPeer._emit('connection', this);
+                  return;
+                }
+                this._emit('data', d);
+              }
+              _onClose() {
+                if (this.closed) return;
+                this.closed = true;
+                this.open = false;
+                conns.delete(this.cid);
+                this._emit('close');
+              }
+              _onError(msg) {
+                this._emit('error', { type: 'socket-error', message: msg });
+                this._onClose();
+              }
+            }
+
+            class LanPeer {
+              constructor(id, opts) {
+                this.isHost = !!id;
+                this.id = id || ('g' + Math.random().toString(36).slice(2, 10));
+                this.open = false;
+                this.destroyed = false;
+                this.disconnected = false;
+                this.listeners = {};
+                startDiscovery();
+                if (this.isHost) {
+                  hostPeer = this;
+                  const cfg = (window.game && window.game.net && window.game.net.cfg0) || {};
+                  let host = 'Игрок';
+                  try { host = window.game.net.hostName(); } catch (e) {}
+                  NL.hostStart(this.id, GAME_VER, host, cfg.max || 8, cfg.pw ? 1 : 0);
+                } else {
+                  // гость готов сразу: список игр берётся из постоянного поиска
+                  setTimeout(() => this._markOpen(), 0);
+                }
+              }
+              on(ev, cb) { (this.listeners[ev] = this.listeners[ev] || []).push(cb); return this; }
+              _emit(ev, arg) { fire(this.listeners[ev], arg); }
+              _markOpen() {
+                if (this.destroyed || this.open) return;
+                this.open = true;
+                this._emit('open', this.id);
+              }
+              reconnect() { this.disconnected = false; }
+              connect(target, opts) {
+                const meta = (opts && opts.metadata) || {};
+                const cid = 'c' + (++cidSeq);
+                const c = new LanConn(cid, false, meta);
+                conns.set(cid, c);
+                const key = String(target).toLowerCase();
+                let left = 14; // ~6 секунд на поиск сервиса в сети
+                const attempt = () => {
+                  if (c.closed) return;
+                  const s = services.get(key);
+                  if (s) { NL.connect(cid, s.ip, s.port); return; }
+                  if (--left <= 0) {
+                    conns.delete(cid);
+                    c.closed = true;
+                    this._emit('error', { type: 'peer-unavailable', message: 'Игра не найдена в сети' });
+                    return;
+                  }
+                  setTimeout(attempt, 400);
+                };
+                attempt();
+                return c;
+              }
+              destroy() {
+                if (this.destroyed) return;
+                this.destroyed = true;
+                this.open = false;
+                if (this.isHost && hostPeer === this) {
+                  hostPeer = null;
+                  try { NL.hostStop(); } catch (e) {}
+                }
+              }
+            }
+            window.LanPeer = LanPeer;
+
+            // события из Android (MainActivity -> LanBridge -> эта функция)
+            window.__lanEvent = function (ev) {
+              try {
+                switch (ev.t) {
+                  case 'host':
+                    if (hostPeer) hostPeer._markOpen();
+                    break;
+                  case 'hosterr':
+                    if (hostPeer) hostPeer._emit('error', { type: 'server-error', message: ev.m });
+                    break;
+                  case 'svc':
+                    services.set(String(ev.name).toLowerCase(), ev);
+                    break;
+                  case 'lost':
+                    services.delete(String(ev.name).toLowerCase());
+                    break;
+                  case 'accept':
+                    conns.set(ev.cid, new LanConn(ev.cid, true));
+                    break;
+                  case 'open': { const c = conns.get(ev.cid); if (c) c._onOpen(); break; }
+                  case 'line': { const c = conns.get(ev.cid); if (c) c._onLine(ev.d); break; }
+                  case 'close': { const c = conns.get(ev.cid); if (c) c._onClose(); break; }
+                  case 'err': { const c = conns.get(ev.cid); if (c) c._onError(ev.m); break; }
+                }
+              } catch (e) { console.error(e); }
+            };
+
+            // --- подмена методов NetManager: интернет-часть отключаем ---
+            NetManager.prototype.mkPeer = function (id, opts) { return new LanPeer(id, opts); };
+            NetManager.prototype.available = function () { return true; };
+            NetManager.prototype.ensurePeer = function (cb) { cb(true); };
+            NetManager.prototype.announce = function () {};       // ntfy не нужен: сервис объявляет NSD
+            NetManager.prototype.publicIp = function (cb) { cb(null); };
+
+            NetManager.prototype.listGames = async function () {
+              startDiscovery();
+              const mine = hostPeer ? hostPeer.id.toLowerCase() : null;
+              const out = [];
+              for (const s of services.values()) {
+                const name = String(s.name);
+                if (!name.toLowerCase().startsWith('pol80-')) continue;
+                if (mine && name.toLowerCase() === mine) continue;
+                out.push({
+                  id: name.slice(6).toLowerCase(),
+                  h: s.h || 'Игрок',
+                  m: '',
+                  n: 1,
+                  x: Number(s.x) || 8,
+                  p: s.p === '1',
+                  v: s.v,
+                  s: 'b',
+                  w: 0,
+                  b: ''
+                });
+              }
+              this.srcInfo = 'Wi-Fi / хотспот';
+              return out;
+            };
+
+            NetManager.prototype.runNetDiag = async function () {
+              startDiscovery();
+              const el = document.getElementById('netMsg');
+              if (el) el.textContent = 'Сеть: Wi-Fi / хотспот. Игр в сети найдено: ' + services.size;
+            };
+
+            // скрываем интернет-кнопки и публичный режим
+            document.addEventListener('DOMContentLoaded', () => {
+              const st = document.createElement('style');
+              st.textContent = '#bHostLan,#bJoinLan,#bDiag{display:none!important}';
+              document.head.appendChild(st);
+              const pub = document.getElementById('hdPub');
+              if (pub && pub.closest('label')) pub.closest('label').style.display = 'none';
+            });
+          })();
+          EOF_8
+
+          test -f app/src/main/assets/index.html || (echo "ОШИБКА: загрузите index.html в app/src/main/assets/" && exit 1)
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Собрать APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poligon80-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
