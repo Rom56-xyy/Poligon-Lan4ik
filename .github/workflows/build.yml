@@ -57,7 +57,7 @@ jobs:
               compileSdk 34
 
               defaultConfig {
-                  applicationId 'ru.poligon80'
+                  applicationId 'ru.poligon80.lan'
                   minSdk 24
                   targetSdk 34
                   versionCode 1
@@ -89,6 +89,7 @@ jobs:
 
               <application
                   android:allowBackup="false"
+          android:icon="@mipmap/ic_launcher"
                   android:label="Poligon 80"
                   android:supportsRtl="true"
                   android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
@@ -97,6 +98,7 @@ jobs:
                       android:name=".MainActivity"
                       android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
                       android:exported="true"
+            android:screenOrientation="sensorLandscape"
                       android:windowSoftInputMode="adjustResize">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -697,6 +699,7 @@ jobs:
           })();
           EOF_8
 
+          test -f app/src/main/res/mipmap-xxhdpi/ic_launcher.png || (echo "ОШИБКА: загрузите ic_launcher.png в app/src/main/res/mipmap-xxhdpi/" && exit 1)
           test -f app/src/main/assets/index.html || (echo "ОШИБКА: загрузите index.html в app/src/main/assets/" && exit 1)
 
       - uses: actions/setup-java@v4
@@ -711,7 +714,20 @@ jobs:
       - name: Собрать APK
         run: gradle assembleDebug --no-daemon
 
+      - name: Подписать APK
+        run: |
+          set -e
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK"
+          keytool -genkeypair -keystore poligon.keystore -storepass poligon80 -keypass poligon80 \
+            -alias poligon -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Poligon80" -noprompt
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          echo "apksigner: $APKSIGNER"
+          "$APKSIGNER" sign --ks poligon.keystore --ks-pass pass:poligon80 --key-pass pass:poligon80 \
+            --ks-key-alias poligon --out app/build/outputs/apk/debug/poligon80-signed.apk "$APK"
+          "$APKSIGNER" verify --verbose app/build/outputs/apk/debug/poligon80-signed.apk
+
       - uses: actions/upload-artifact@v4
         with:
           name: poligon80-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/poligon80-signed.apk
